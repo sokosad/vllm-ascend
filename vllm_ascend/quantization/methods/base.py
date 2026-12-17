@@ -54,12 +54,28 @@ __all__ = [
     "WeightSwitchRepeatSpec",
     "WeightSwitchMixin",
     "WeightSwitchState",
+    "clone_expert_weights",
     "require_mx_weight_format",
 ]
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
     from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+
+
+def clone_expert_weights(layer: torch.nn.Module, tensor: torch.Tensor, *, fp32: bool = False) -> list[torch.Tensor]:
+    """Keep a fixed kernel list width without allocating inactive static slots."""
+    slots = getattr(layer, "_static_logical_to_local_slot", None)
+    width = tensor.shape[0]
+    active = width if slots is None else len(slots)
+    if not 0 < active <= width:
+        raise ValueError("Invalid active expert count for the local weight tensor")
+    # Unbind before slicing so FRACTAL_NZ weights use the standard clone path.
+    weights = [weight.clone() for weight in tensor.data.unbind(dim=0)[:active]]
+    if fp32:
+        weights = [weight.to(torch.float32) for weight in weights]
+    # Padding is never routed. Operators still expect valid read-only pointers.
+    return weights + [weights[0]] * (width - active)
 
 
 def get_moe_num_logical_experts(

@@ -21,6 +21,8 @@ from vllm_ascend.distributed.eplb.placement import (
 from vllm_ascend.ops.fused_moe.eplb import record_expert_tokens
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+from vllm_ascend.quantization.methods.base import clone_expert_weights
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 
 
@@ -85,7 +87,7 @@ def _payload(*, with_draft: bool = True) -> dict:
     return data
 
 
-def _make_controller(path: str, *, log_balancedness: bool = False) -> AscendEPLBController:
+def _make_controller(path: str, *, log_balancedness: bool = False, cross_layer: bool = False) -> AscendEPLBController:
     parallel_cfg = SimpleNamespace(
         enable_eplb=True,
         enable_elastic_ep=False,
@@ -102,7 +104,7 @@ def _make_controller(path: str, *, log_balancedness: bool = False) -> AscendEPLB
     ctrl = AscendEPLBController(
         parallel_cfg,
         torch.device("cpu"),
-        EplbConfig(mode="static", expert_placement_path=path, load_collection_phase="decode"),
+        EplbConfig(mode="static", expert_placement_path=path, load_collection_phase="decode", cross_layer=cross_layer),
     )
     assert not hasattr(parallel_cfg.eplb_config, "_vllm_ascend_eplb_auto_selected")
     return ctrl
@@ -290,3 +292,41 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
         assert bool(log_ctrl.state.should_record_tensor.item()) is True
         log_ctrl.step(is_dummy=True, is_profile=True)
         assert log_ctrl.state.expert_rearrangement_step == 2
+
+
+@pytest.mark.parametrize("quant_type", [QuantType.W4A8, QuantType.W8A8])
+def test_cross_layer_load_before_construction(tmp_path, quant_type):
+    path = tmp_path / "placement.json"
+    data = _payload(with_draft=False)
+    data["version"] = 2
+    data["target"]["physical_to_logical_map"] = [[0, 1, 3, 2, 3, 0], [0, 1, -1, 2, 3, -1]]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    ep_group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=_FakeCpuGroup())
+    ctrl = _make_controller(str(path), cross_layer=True)
+    cfg = SimpleNamespace(parallel_config=ctrl.parallel_config, load_config=SimpleNamespace(load_format="safetensors"))
+    with (
+        patch("vllm_ascend.worker.v2.eplb.get_ep_group", return_value=ep_group),
+        patch("vllm_ascend.distributed.eplb.eplb_state.get_ep_group", return_value=ep_group),
+        patch("vllm_ascend.worker.v2.eplb.get_mixture_of_experts_model", side_effect=lambda m: m),
+        patch("torch.distributed.get_global_rank", return_value=0),
+        patch("torch.distributed.broadcast_object_list"),
+    ):
+        ctrl.prepare_load()
+        assert ctrl.parallel_config.eplb_config.num_redundant_experts == 2
+        model = _FakeMoEModel(2)
+        for layer in model.moe_layers:
+            layer.routed_experts.quant_method = SimpleNamespace(quant_method=SimpleNamespace(quant_type=quant_type))
+        ctrl.bind_model_for_static_load(model, cfg, SimpleNamespace())
+        ctrl.maybe_start_async_loop(False)
+    hot, cold = model.moe_layers
+    assert hot.routed_experts._static_logical_to_local_slot == {0: 0, 1: 1, 3: 2}
+    assert cold.routed_experts._static_logical_to_local_slot == {0: 0, 1: 1}
+    assert cold.eplb_state.logical_replica_count.tolist() == [1, 1, 1, 1]
+    assert set(cold.eplb_state.expert_replica_routing_table.flatten().tolist()) == {0, 1, 3, 4}
+    weights = torch.arange(12, dtype=torch.float16).view(3, 4)
+    active = clone_expert_weights(hot.routed_experts, weights)
+    assert len({t.data_ptr() for t in active}) == 3
+    padded = clone_expert_weights(cold.routed_experts, weights, fp32=True)
+    assert len(padded) == 3 and padded[2] is padded[0]
+    assert torch.equal(torch.stack(padded[:2]), weights[:2].float())
+    assert padded[0].dtype == torch.float32

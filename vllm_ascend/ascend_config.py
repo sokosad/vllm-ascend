@@ -338,7 +338,9 @@ def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.exp
 # Keys of additional_config.eplb_config (and of its stair_config) that the
 # Model Runner V2 EPLB supports. Any other key is warned about and left out of
 # the typed config.
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
+_V2_EPLB_CONFIG_FIELDS = frozenset(
+    {"load_collection_phase", "mode", "expert_placement_path", "stair_config", "cross_layer"}
+)
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 
@@ -352,6 +354,7 @@ class EplbConfig:
     mode: Literal["dynamic", "static"] = "dynamic"
     stair_config: StairConfig = dataclasses.field(default_factory=StairConfig)
     expert_placement_path: str | None = None
+    cross_layer: bool = False
 
     @classmethod
     def from_additional_config(cls, eplb_config: Any) -> EplbConfig:
@@ -1311,6 +1314,17 @@ class AscendConfig:
         # configuration without --enable-eplb reports --enable-eplb and not the path.
         if self.eplb_config.mode == "static" and self.eplb_config.expert_placement_path is None:
             raise ValueError("Static EPLB requires additional_config.eplb_config.expert_placement_path.")
+        if self.eplb_config.cross_layer:
+            if self.eplb_config.mode != "static":
+                raise ValueError("Cross-layer EPLB requires static mode.")
+            if self.eplb_config.expert_placement_path is None or not parallel_config.enable_eplb:
+                raise ValueError("Cross-layer EPLB requires --enable-eplb and expert_placement_path.")
+            if parallel_config.pipeline_parallel_size != 1 or vllm_config.speculative_config is not None:
+                raise ValueError("Cross-layer EPLB requires a single pipeline stage and no speculative decoding.")
+            if parallel_config.eplb_config.num_redundant_experts:
+                raise ValueError("Cross-layer EPLB selects its own budget. Omit num_redundant_experts.")
+            if vllm_config.load_config.load_format == "dummy":
+                raise ValueError("Cross-layer EPLB requires checkpoint weights.")
         # Phase-filtered load collection is not supported with data parallelism
         # yet: owner-counted MoE paths cannot tell which DP rank sent a token,
         # so a mixed-phase step is dropped and the other phase's windows starve.

@@ -24,6 +24,7 @@ from vllm.distributed.eplb import eplb_state as _upstream_eplb_state
 from vllm.logger import logger
 
 PLACEMENT_SNAPSHOT_VERSION = 1
+CROSS_LAYER_SNAPSHOT_VERSION = 2
 _REQUIRED_KEYS = frozenset({"version", "ep_size", "target"})
 _MODEL_KEYS = frozenset({"num_logical_experts", "num_redundant_experts", "physical_to_logical_map"})
 _HEADER_STRUCT = struct.Struct("!I32s")
@@ -38,7 +39,7 @@ def _require_int(value: Any, name: str, minimum: int) -> int:
     return value
 
 
-def _validate_model_entry(entry: Any, role: str, ep_size: int) -> None:
+def _validate_model_entry(entry: Any, role: str, ep_size: int, *, cross_layer: bool = False) -> None:
     if not isinstance(entry, dict) or set(entry) != _MODEL_KEYS:
         raise ValueError(f"EPLB {role} placement must contain exactly {sorted(_MODEL_KEYS)}")
     num_logical = _require_int(entry["num_logical_experts"], f"{role}.num_logical_experts", 1)
@@ -51,37 +52,61 @@ def _validate_model_entry(entry: Any, role: str, ep_size: int) -> None:
         raise ValueError(f"EPLB {role}.physical_to_logical_map must be a non-empty list of layer lists")
 
     slots_per_rank = num_physical // ep_size
+    base, remainder = divmod(num_logical, ep_size)
+    if cross_layer and (remainder or ep_size < 2):
+        raise ValueError("Cross-layer EPLB requires equal nonempty primary partitions on at least two ranks")
+    active_per_rank = [0] * ep_size
+    max_active = 0
     expected = set(range(num_logical))
     for layer_idx, row in enumerate(mapping):
         if len(row) != num_physical:
             raise ValueError(f"EPLB {role} layer {layer_idx} has an invalid physical slot count")
-        if any(type(e) is not int or not 0 <= e < num_logical for e in row):
+        min_id = -1 if cross_layer else 0
+        if any(type(e) is not int or not min_id <= e < num_logical for e in row):
             raise ValueError(f"EPLB {role} layer {layer_idx} contains an invalid logical expert ID")
-        if set(row) != expected:
+        primaries = row
+        if cross_layer:
+            primaries = [eid for slot, eid in enumerate(row) if slot % slots_per_rank < base]
+        if set(primaries) != expected:
             raise ValueError(f"EPLB {role} layer {layer_idx} does not cover every logical expert")
         for rank in range(ep_size):
             slot_slice = row[rank * slots_per_rank : (rank + 1) * slots_per_rank]
-            if len(set(slot_slice)) != slots_per_rank:
+            if cross_layer:
+                active = slots_per_rank - slot_slice.count(-1)
+                slot_slice = slot_slice[:active]
+                if -1 in slot_slice:
+                    raise ValueError("Cross-layer EPLB requires contiguous replicas before padding")
+                active_per_rank[rank] += active - base
+                max_active = max(max_active, active)
+            if len(set(slot_slice)) != len(slot_slice):
                 raise ValueError(f"EPLB {role} layer {layer_idx} contains duplicate logical experts on rank {rank}")
 
+    if cross_layer and (max_active != slots_per_rank or max(active_per_rank) > len(mapping)):
+        raise ValueError("Cross-layer EPLB requires compact rows and at most one replica per layer on average per rank")
 
-def validate_placement_snapshot(snapshot: Any) -> None:
+
+def validate_placement_snapshot(snapshot: Any, *, cross_layer: bool = False) -> None:
     if not isinstance(snapshot, dict):
         raise ValueError("EPLB placement snapshot must be a JSON object")
-    if type(snapshot.get("version")) is not int or snapshot["version"] != PLACEMENT_SNAPSHOT_VERSION:
+    version = CROSS_LAYER_SNAPSHOT_VERSION if cross_layer else PLACEMENT_SNAPSHOT_VERSION
+    if type(snapshot.get("version")) is not int or snapshot["version"] != version:
         raise ValueError(f"Unsupported EPLB placement version: {snapshot.get('version')!r}")
     keys = set(snapshot)
     if _REQUIRED_KEYS - keys or keys - _REQUIRED_KEYS - {"draft"}:
         raise ValueError(f"EPLB placement snapshot must contain {sorted(_REQUIRED_KEYS)} and optional 'draft'")
     ep_size = _require_int(snapshot["ep_size"], "ep_size", 1)
-    _validate_model_entry(snapshot["target"], "target", ep_size)
+    if cross_layer and "draft" in snapshot:
+        raise ValueError("Cross-layer EPLB does not support a draft model")
+    _validate_model_entry(snapshot["target"], "target", ep_size, cross_layer=cross_layer)
     if "draft" in snapshot:
         _validate_model_entry(snapshot["draft"], "draft", ep_size)
 
 
-def write_placement_snapshot(path: str | os.PathLike[str], snapshot: dict[str, Any]) -> None:
+def write_placement_snapshot(
+    path: str | os.PathLike[str], snapshot: dict[str, Any], *, cross_layer: bool = False
+) -> None:
     """Validate and atomically replace the destination file on the same filesystem."""
-    validate_placement_snapshot(snapshot)
+    validate_placement_snapshot(snapshot, cross_layer=cross_layer)
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary: Path | None = None
@@ -450,15 +475,17 @@ def read_static_placement_snapshot(
     ep_group: Any,
     pp_group: Any | None = None,
     pp_rank: int = 0,
+    *,
+    cross_layer: bool = False,
 ) -> dict[str, Any]:
-    """Read and validate the v1 snapshot on global rank 0 and broadcast it."""
+    """Read and validate the snapshot on global rank 0 and broadcast it."""
     packet: Any = None
     if ep_group.rank() == 0:
         if pp_rank == 0:
             try:
                 with open(path, encoding="utf-8") as source:
                     data = json.load(source)
-                validate_placement_snapshot(data)
+                validate_placement_snapshot(data, cross_layer=cross_layer)
                 packet = ("ok", data)
             except OSError as exc:
                 packet = ("io", f"EPLB placement {path!r} could not be read: {exc}")
@@ -547,7 +574,7 @@ def apply_static_rows_to_model(
     for idx, (layer, row) in enumerate(zip(moe_model.moe_layers, rows)):
         slot_slice = row[start : start + slots_per_rank]
         getattr(layer, "routed_experts", layer)._static_logical_to_local_slot = {
-            eid: slot for slot, eid in enumerate(slot_slice)
+            eid: slot for slot, eid in enumerate(slot_slice) if eid >= 0
         }
         layer.set_eplb_state(idx, load_buf, l2p, rep)
         if log_state is None and layer.eplb_state is not None:

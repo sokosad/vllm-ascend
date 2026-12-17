@@ -34,6 +34,7 @@ from vllm_ascend.distributed.eplb.placement import (
 )
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
 from vllm_ascend.patch.platform.patch_eplb import _clear_auto_selected, resolve_ascend_eplb_communicator
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 def is_eplb_load_collection_phase_matched(
@@ -72,6 +73,7 @@ class AscendEPLBController(EPLBController):
         self.load_collection_phase = ascend_eplb_config.load_collection_phase
         self.expert_placement_path = ascend_eplb_config.expert_placement_path
         self.mode = ascend_eplb_config.mode
+        self.cross_layer = ascend_eplb_config.cross_layer
         # The communicator choice needs one binding class on every EPLB rank,
         # so reach a group consensus before the policy or state is built.
         self.eplb_policy = None
@@ -92,6 +94,18 @@ class AscendEPLBController(EPLBController):
         self._snapshot = None
         self._spec_config = None
         self._draft_bound = False
+        if self.parallel_config.enable_eplb and self.mode == "static" and self.cross_layer:
+            assert self.expert_placement_path is not None
+            ep_group = get_ep_group()
+            self._snapshot = read_static_placement_snapshot(
+                self.expert_placement_path, ep_group.cpu_group, cross_layer=True
+            )
+            if self._snapshot["ep_size"] != ep_group.world_size:
+                raise ValueError("Cross-layer EPLB snapshot ep_size does not match the runtime EP group")
+            # The model constructor needs the padded routing width. Only the
+            # active slots become independent resident weights after loading.
+            target = self._snapshot["target"]
+            self.parallel_config.eplb_config.num_redundant_experts = target["num_redundant_experts"]
         ACTIVE_STATIC_CONTROLLER.set(self if self.parallel_config.enable_eplb and self.mode == "static" else None)
         if self.parallel_config.enable_eplb and self.mode != "static":
             self.state = AscendEplbState(self.parallel_config, self.device, self.eplb_policy)
@@ -183,12 +197,20 @@ class AscendEPLBController(EPLBController):
             if pp_size > 1 and pp_cpu_group is None:
                 raise RuntimeError("PP CPU group is required for multi-stage static EPLB.")
             pp_group = pp_cpu_group if pp_size > 1 else None
-            self._snapshot = read_static_placement_snapshot(
-                self.expert_placement_path, ep_group.cpu_group, pp_group, pp_rank
-            )
+            if not self.cross_layer:
+                self._snapshot = read_static_placement_snapshot(
+                    self.expert_placement_path, ep_group.cpu_group, pp_group, pp_rank
+                )
+            elif self._snapshot is None:
+                raise RuntimeError("Cross-layer EPLB must prepare the snapshot before model construction")
             rows = slice_static_role_rows(self._snapshot, "target", moe_model, ep_group.cpu_group, pp_group, pp_rank)
             model_name = None
         if rows:
+            if self.cross_layer:
+                for layer in moe_model.moe_layers:
+                    routed = getattr(layer, "routed_experts", layer)
+                    if routed.quant_type not in (QuantType.W4A8, QuantType.W8A8):
+                        raise ValueError("Cross-layer EPLB requires W4A8 or W8A8 expert weight lists")
             if getattr(self.parallel_config.eplb_config, "log_balancedness", False) and self.state is None:
                 # Main eagerly constructs a policy. Static logging only records load.
                 policy = DefaultEplbPolicy()
@@ -204,6 +226,18 @@ class AscendEPLBController(EPLBController):
                 model_config=model_config,
                 model_name=model_name,
             )
+            if self.cross_layer:
+                base = moe_model.num_logical_experts // ep_group.world_size
+                replicas = sum(
+                    len(getattr(layer, "routed_experts", layer)._static_logical_to_local_slot) - base
+                    for layer in moe_model.moe_layers
+                )
+                logger.info(
+                    "Cross-layer EPLB rank=%d local_width=%d active_replicas=%d",
+                    ep_group.rank_in_group,
+                    len(rows[0]) // ep_group.world_size,
+                    replicas,
+                )
             if self.state is not None:
                 self._has_registered_models = True
 

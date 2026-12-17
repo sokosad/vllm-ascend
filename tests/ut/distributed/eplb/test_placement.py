@@ -175,3 +175,22 @@ def test_asymmetric_role_stats_preserve_pending_commits(tmp_path: Path):
     saved2 = json.loads(out_target.read_text(encoding="utf-8"))
     assert saved2["target"]["physical_to_logical_map"] == [[1, 0]]
     assert saved2["draft"]["physical_to_logical_map"] == [[1, 0]]
+
+
+@pytest.mark.parametrize(
+    ("row", "pattern"),
+    [
+        ([0, -1, 1, 2, 3, -1], "cover every"),
+        ([0, 1, 0, 2, 3, -1], "duplicate logical"),
+        ([0, 1, -1, 2, 3, -1], "compact"),
+        ([0, 1, -2, 2, 3, -1], "invalid logical"),
+        ([0, 1, -1, 2, 2, 3, -1, -1], "contiguous"),
+        ([0, 1, 2, 3, 2, 3, -1, -1], "at most one replica"),
+    ],
+)
+def test_cross_layer_validation(row, pattern):
+    data = _snapshot()
+    data["version"] = 2
+    data["target"].update(num_redundant_experts=len(row) - 4, physical_to_logical_map=[row])
+    with pytest.raises(ValueError, match=pattern):
+        validate_placement_snapshot(data, cross_layer=True)
