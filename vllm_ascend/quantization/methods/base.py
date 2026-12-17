@@ -65,11 +65,13 @@ if TYPE_CHECKING:
 
 def clone_expert_weights(layer: torch.nn.Module, tensor: torch.Tensor, *, fp32: bool = False) -> list[torch.Tensor]:
     """Keep a fixed kernel list width without allocating inactive static slots."""
-    slots = getattr(layer, "_static_logical_to_local_slot", None)
     width = tensor.shape[0]
-    active = width if slots is None else len(slots)
-    if not 0 < active <= width:
-        raise ValueError("Invalid active expert count for the local weight tensor")
+    # Never infer padding from a short slot dictionary. Other backends can
+    # append shared experts, which must retain their own storage.
+    padding = getattr(layer, "_static_eplb_padding", 0)
+    active = width - padding
+    if padding and (active <= 0 or len(layer._static_logical_to_local_slot) != active):
+        raise ValueError("Cross-layer EPLB weight tensor does not match its active slots")
     # Unbind before slicing so FRACTAL_NZ weights use the standard clone path.
     weights = [weight.clone() for weight in tensor.data.unbind(dim=0)[:active]]
     if fp32:

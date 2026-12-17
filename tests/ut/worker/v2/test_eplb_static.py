@@ -341,3 +341,10 @@ def test_cross_layer_load_before_construction(tmp_path, quant_type, redundant):
     assert len(padded) == 3 and padded[2] is padded[0]
     assert torch.equal(torch.stack(padded[:2]), weights[:2].float())
     assert padded[0].dtype == torch.float32
+    with pytest.raises(ValueError, match="active slots"):
+        clone_expert_weights(cold.routed_experts, torch.ones(4, 4))
+    # Without an explicit padding marker a shorter map cannot truncate
+    # unrelated shared expert tensors.
+    legacy = nn.Module()
+    legacy._static_logical_to_local_slot = {0: 0, 1: 1}
+    assert len({w.data_ptr() for w in clone_expert_weights(legacy, weights)}) == 3

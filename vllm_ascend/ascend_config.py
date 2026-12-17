@@ -1317,6 +1317,8 @@ class AscendConfig:
         if self.eplb_config.cross_layer:
             if self.eplb_config.expert_placement_path is None or not parallel_config.enable_eplb:
                 raise ValueError("Cross-layer EPLB requires --enable-eplb and expert_placement_path.")
+            if self.mix_placement:
+                raise ValueError("Cross-layer EPLB does not support mix_placement.")
             if parallel_config.pipeline_parallel_size != 1 or vllm_config.speculative_config is not None:
                 raise ValueError("Cross-layer EPLB requires a single pipeline stage and no speculative decoding.")
             if parallel_config.eplb_config.num_redundant_experts:

@@ -2937,6 +2937,10 @@ class TestEplbConfig(TestBase):
         self.assertTrue(self._validate(args, config).eplb_config.cross_layer)
         with self.assertRaisesRegex(ValueError, "expert_placement_path"):
             self._validate({"cross_layer": True}, config)
+        mixed = self._build(args)
+        mixed.mix_placement = True
+        with self.assertRaisesRegex(ValueError, "mix_placement"):
+            mixed._derive_eplb_config(config)
         upstream.policy = "default"
         with self.assertRaisesRegex(ValueError, "stair policy"):
             self._validate(args, config)
