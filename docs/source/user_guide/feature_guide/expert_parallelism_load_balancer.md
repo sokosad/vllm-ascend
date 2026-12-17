@@ -126,7 +126,7 @@ above deviate from them, and when to do the same:
 These fields may also be passed together as JSON through `--eplb-config`.
 Keep upstream fields in `--eplb-config`; Ascend EPLB fields under
 `additional_config.eplb_config` are `load_collection_phase`, `mode`,
-`expert_placement_path`, and `stair_config`.
+`expert_placement_path`, `cross_layer`, and `stair_config`.
 
 Ascend extends the upstream `policy` field without adding a second selector.
 For example, use `--eplb-config.policy default` to run the upstream policy;
@@ -134,7 +134,7 @@ omit it or set it to `stair` to run STAIR.
 
 ### Static Deployment Import
 
-`eplb_config.mode="static"` loads expert weights directly into the physical
+By default, `eplb_config.mode="static"` loads expert weights directly into the physical
 slots specified by a `version: 1` placement snapshot JSON during checkpoint
 loading, then keeps fixed expert-replica routing without EPLB communicators,
 staging buffers, or weight migration. Runtime load recording is skipped by
@@ -252,6 +252,67 @@ asynchronous movement. It rejects:
 
 Validate the target model, topology, graph mode, and traffic independently
 before production use.
+
+### Cross-Layer Replica Allocation
+
+A hot layer can benefit from several extra experts while a cold layer needs
+none. Set `additional_config.eplb_config.cross_layer=true` to share one replica
+budget per EP rank across all routed layers. This experimental path uses a
+calibration run followed by a static deployment. Omit `num_redundant_experts`
+in both runs. The default remains `cross_layer=false`.
+
+Use a W4A8 or W8A8 model with expert weight lists, one EP group covering all
+workers, and a logical expert count divisible by the EP size. Use real checkpoint
+weights. Pipeline parallelism, speculative decoding and `mix_placement` are
+unsupported. The standard EPLB constraints also apply.
+
+First, choose a fresh JSON path on rank zero and run representative traffic
+through at least one STAIR interval. This example uses short collection
+windows for calibration.
+
+```bash
+vllm serve "$MODEL" --tensor-parallel-size 8 \
+  --enable-expert-parallel --enable-eplb \
+  --eplb-config '{"policy":"stair","window_size":64,"step_interval":64}' \
+  --additional-config '{"eplb_config":{"mode":"dynamic","cross_layer":true,"expert_placement_path":"/data/eplb/calibration.json"}}'
+```
+
+Rank zero uses the first eligible global load window with at least three
+chronological bins. The planner divides it into up to four samples and
+evaluates layouts on the full sample set and on each held-out sample.
+It compares the mean and worst layer peak-to-mean rank loads, assuming
+replicas split traffic evenly. These are estimates of balance. Measure
+throughput and latency on separate traffic.
+
+The planner tests zero replicas, then successively doubles the per-rank
+budget from one up to the number of layers. It gives slots to the experts
+with the largest reduction in squared work and places the primaries around
+these copies. It selects the smallest improving budget within 1% of both
+best estimates on every sample and requires a worst ratio of at most 1.10
+for extra replicas. If none qualifies, it keeps zero replicas. It can still
+reorder primary experts when every sample is at least as balanced as the
+original layout and some improve.
+
+After the log reports `Exported cross-layer EPLB calibration`, restart with
+the same checkpoint, topology and weight format.
+
+```bash
+vllm serve "$MODEL" --tensor-parallel-size 8 \
+  --enable-expert-parallel --enable-eplb \
+  --additional-config '{"eplb_config":{"mode":"static","cross_layer":true,"expert_placement_path":"/data/eplb/calibration.json"}}'
+```
+
+This mode writes one version 2 snapshot atomically. Its
+`target.num_redundant_experts` counts routing positions across all ranks in
+a padded layer. A `-1` marks an inactive trailing position. The loader reads
+the routing width before constructing the model. Each active slot gets its
+own weights. Inactive slots reuse read-only pointers and receive no routes.
+Initial checkpoint loading still needs temporary full-width tensors.
+
+Calibration adds CPU work during the first eligible interval. The static
+placement remains fixed. Recalibrate to a new path when traffic changes.
+Monitor the reported per-rank `active_replicas`, memory use after loading
+and KV cache capacity before deploying.
 
 ## Performance Ceiling Analysis (enable_force_eplb)
 
