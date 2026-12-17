@@ -110,7 +110,7 @@ class AscendEPLBController(EPLBController):
         if self.parallel_config.enable_eplb and self.mode != "static":
             self.state = AscendEplbState(self.parallel_config, self.device, self.eplb_policy)
             if self.expert_placement_path is not None:
-                self.state.enable_placement_export(self.expert_placement_path)
+                self.state.enable_placement_export(self.expert_placement_path, cross_layer=self.cross_layer)
 
     def maybe_start_async_loop(
         self,

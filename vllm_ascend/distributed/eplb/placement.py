@@ -81,6 +81,8 @@ def _validate_model_entry(entry: Any, role: str, ep_size: int, *, cross_layer: b
             if len(set(slot_slice)) != len(slot_slice):
                 raise ValueError(f"EPLB {role} layer {layer_idx} contains duplicate logical experts on rank {rank}")
 
+    if cross_layer and len(set(active_per_rank)) != 1:
+        raise ValueError("Cross-layer EPLB requires the same total replica budget on every rank")
     if cross_layer and (max_active != slots_per_rank or max(active_per_rank) > len(mapping)):
         raise ValueError("Cross-layer EPLB requires compact rows and at most one replica per layer on average per rank")
 

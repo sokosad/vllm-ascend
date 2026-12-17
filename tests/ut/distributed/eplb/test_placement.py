@@ -185,7 +185,8 @@ def test_asymmetric_role_stats_preserve_pending_commits(tmp_path: Path):
         ([0, 1, -1, 2, 3, -1], "compact"),
         ([0, 1, -2, 2, 3, -1], "invalid logical"),
         ([0, 1, -1, 2, 2, 3, -1, -1], "contiguous"),
-        ([0, 1, 2, 3, 2, 3, -1, -1], "at most one replica"),
+        ([0, 1, 2, 2, 3, -1], "same total"),
+        ([0, 1, 2, 3, 2, 3, 0, 1], "at most one replica"),
     ],
 )
 def test_cross_layer_validation(row, pattern):

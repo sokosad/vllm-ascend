@@ -905,3 +905,29 @@ def test_allgather_dummy_step_still_follows_the_gathered_contract():
 
     assert upstream_step.call_args.kwargs["is_dummy"] is True
     assert int(state._local_load_collection_mask[0]) == 0
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_cross_layer_exports_one_global_window(monkeypatch, tmp_path, rank):
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(eplb_state, "get_ep_group", lambda: SimpleNamespace(rank_in_group=rank, world_size=2))
+    monkeypatch.setattr(eplb_state, "_get_pp_topology", lambda: (0, 1, None))
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._cross_layer_path = None
+    path = tmp_path / "plan.json"
+    state.enable_placement_export(str(path), cross_layer=True)
+    if rank:
+        assert state._cross_layer_path is None
+        return
+    assert state._cross_layer_path == str(path)
+    stats = eplb_state.PreparedLoadStats(torch.ones(2, 1, 4, dtype=torch.int32))
+    state._export_cross_layer_once({"target": stats})
+    assert not path.exists()
+    stats = eplb_state.PreparedLoadStats(torch.zeros(4, 1, 4, dtype=torch.int32))
+    state._export_cross_layer_once({"target": stats})
+    assert not path.exists()
+    stats = eplb_state.PreparedLoadStats(torch.ones(4, 1, 4, dtype=torch.int32))
+    state._export_cross_layer_once({"target": stats})
+    assert state._cross_layer_path is None
+    assert json.loads(path.read_text())["target"]["num_redundant_experts"] == 0

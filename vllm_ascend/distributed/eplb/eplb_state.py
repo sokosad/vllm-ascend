@@ -36,8 +36,9 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from vllm_ascend import ascend_config
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
+from vllm_ascend.distributed.eplb.cross_layer import build_cross_layer_snapshot
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
-from vllm_ascend.distributed.eplb.placement import PlacementExporter
+from vllm_ascend.distributed.eplb.placement import PlacementExporter, write_placement_snapshot
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
 from vllm_ascend.distributed.eplb.tensor_ops import (
@@ -295,6 +296,7 @@ class AscendEplbState(_eplb_state.EplbState):
         self._close_error: Exception | None = None
         self._hixl_session: _HixlSession | None = None
         self._exporter: PlacementExporter | None = None
+        self._cross_layer_path: str | None = None
         self._placement_model_roles: dict[str, str] = {}
         self._last_included_load_steps: torch.Tensor | None = None
         # vLLM main renamed ``EplbState.cuda_device_index`` to ``device_index``
@@ -390,7 +392,7 @@ class AscendEplbState(_eplb_state.EplbState):
                 model_state._placement_export_map = model_state.physical_to_logical_map.to("cpu", copy=True)
             model_state._on_placement_layer_committed = lambda r=role: exporter.mark_committed(r)
 
-    def enable_placement_export(self, path: str) -> None:
+    def enable_placement_export(self, path: str, *, cross_layer: bool = False) -> None:
         if getattr(self, "model_states", None):
             raise RuntimeError("EPLB placement export must be configured before registering models.")
         if not torch.distributed.is_initialized():
@@ -399,6 +401,12 @@ class AscendEplbState(_eplb_state.EplbState):
         pp_rank, pp_size, _ = _get_pp_topology()
         if ep_group.world_size * pp_size != torch.distributed.get_world_size():
             raise ValueError("EPLB placement export requires one EP group per PP stage covering all worker ranks.")
+        if cross_layer:
+            # STAIR already reduces logical counts for all ranks. Only rank
+            # zero needs the calibration path. Never mix in v1 snapshots.
+            if ep_group.rank_in_group == 0:
+                self._cross_layer_path = path
+            return
         self._placement_model_roles = {}
         self._exporter = PlacementExporter(
             ep_size=ep_group.world_size,
@@ -407,6 +415,25 @@ class AscendEplbState(_eplb_state.EplbState):
             is_stage_leader=ep_group.rank_in_group == 0,
             path=path,
         )
+
+    def _export_cross_layer_once(self, stats: dict[str, PreparedLoadStats]) -> None:
+        assert self._cross_layer_path is not None
+        (sample,) = stats.values()
+        if sample.values.shape[0] < 3:
+            return
+        with gpu_sync_allowed():
+            bins = sample.values.detach().cpu().numpy()
+        path = self._cross_layer_path
+        try:
+            snapshot = build_cross_layer_snapshot(bins, get_ep_group().world_size)
+            write_placement_snapshot(path, snapshot, cross_layer=True)
+        except (OSError, ValueError) as exc:
+            # Calibration is rank-local. An unusable window or output path
+            # must not strand the other ranks waiting for STAIR.
+            logger.warning("Could not export cross-layer EPLB calibration to %s: %s", path, exc)
+            return
+        self._cross_layer_path = None
+        logger.info("Exported cross-layer EPLB calibration to %s", path)
 
     def _get_role_model_state(self, role: str) -> Any | None:
         roles = getattr(self, "_placement_model_roles", {})
@@ -894,6 +921,8 @@ class AscendEplbState(_eplb_state.EplbState):
             self._last_included_load_steps = None
             global_load_stats = self.collect_global_load_stats()
             if global_load_stats is not None:
+                if getattr(self, "_cross_layer_path", None) is not None:
+                    self._export_cross_layer_once(global_load_stats)
                 if getattr(self, "_exporter", None) is not None:
                     self._maybe_evaluate_and_export_placement(included_steps=self._last_included_load_steps)
                 self.publish_async_load_stats(global_load_stats)

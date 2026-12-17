@@ -141,7 +141,7 @@ class TestAscendEPLBController(unittest.TestCase):
             state.is_async = True
             state_cls.return_value = state
             controller.prepare_load()
-            state.enable_placement_export.assert_called_once_with("/tmp/placement.json")
+            state.enable_placement_export.assert_called_once_with("/tmp/placement.json", cross_layer=False)
 
             controller.maybe_start_async_loop(eplb_models_added=False, load_dummy_weights=False)
             state.setup_pp_placement_export.assert_called_once_with()

@@ -295,11 +295,15 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
 
 
 @pytest.mark.parametrize("quant_type", [QuantType.W4A8, QuantType.W8A8])
-def test_cross_layer_load_before_construction(tmp_path, quant_type):
+@pytest.mark.parametrize("redundant", [0, 2])
+def test_cross_layer_load_before_construction(tmp_path, quant_type, redundant):
     path = tmp_path / "placement.json"
     data = _payload(with_draft=False)
     data["version"] = 2
-    data["target"]["physical_to_logical_map"] = [[0, 1, 3, 2, 3, 0], [0, 1, -1, 2, 3, -1]]
+    data["target"]["num_redundant_experts"] = redundant
+    data["target"]["physical_to_logical_map"] = (
+        [[0, 1, 3, 2, 3, 0], [0, 1, -1, 2, 3, -1]] if redundant else [[3, 1, 0, 2], [2, 0, 1, 3]]
+    )
     path.write_text(json.dumps(data), encoding="utf-8")
     ep_group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=_FakeCpuGroup())
     ctrl = _make_controller(str(path), cross_layer=True)
@@ -312,13 +316,20 @@ def test_cross_layer_load_before_construction(tmp_path, quant_type):
         patch("torch.distributed.broadcast_object_list"),
     ):
         ctrl.prepare_load()
-        assert ctrl.parallel_config.eplb_config.num_redundant_experts == 2
-        model = _FakeMoEModel(2)
+        assert ctrl.parallel_config.eplb_config.num_redundant_experts == redundant
+        model = _FakeMoEModel(2, num_redundant=redundant)
         for layer in model.moe_layers:
             layer.routed_experts.quant_method = SimpleNamespace(quant_method=SimpleNamespace(quant_type=quant_type))
         ctrl.bind_model_for_static_load(model, cfg, SimpleNamespace())
         ctrl.maybe_start_async_loop(False)
     hot, cold = model.moe_layers
+    assert cold.eplb_state.logical_to_physical_map.dtype == torch.int64
+    assert cold.eplb_state.expert_replica_routing_table.dtype == torch.int32
+    if not redundant:
+        assert hot.routed_experts._static_logical_to_local_slot == {3: 0, 1: 1}
+        assert cold.eplb_state.expert_replica_routing_table[0].tolist() == [1, 2, 0, 3]
+        assert len(clone_expert_weights(cold.routed_experts, torch.ones(2, 4))) == 2
+        return
     assert hot.routed_experts._static_logical_to_local_slot == {0: 0, 1: 1, 3: 2}
     assert cold.routed_experts._static_logical_to_local_slot == {0: 0, 1: 1}
     assert cold.eplb_state.logical_replica_count.tolist() == [1, 1, 1, 1]

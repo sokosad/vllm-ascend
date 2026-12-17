@@ -1315,14 +1315,21 @@ class AscendConfig:
         if self.eplb_config.mode == "static" and self.eplb_config.expert_placement_path is None:
             raise ValueError("Static EPLB requires additional_config.eplb_config.expert_placement_path.")
         if self.eplb_config.cross_layer:
-            if self.eplb_config.mode != "static":
-                raise ValueError("Cross-layer EPLB requires static mode.")
             if self.eplb_config.expert_placement_path is None or not parallel_config.enable_eplb:
                 raise ValueError("Cross-layer EPLB requires --enable-eplb and expert_placement_path.")
             if parallel_config.pipeline_parallel_size != 1 or vllm_config.speculative_config is not None:
                 raise ValueError("Cross-layer EPLB requires a single pipeline stage and no speculative decoding.")
             if parallel_config.eplb_config.num_redundant_experts:
                 raise ValueError("Cross-layer EPLB selects its own budget. Omit num_redundant_experts.")
+            if self.eplb_config.mode == "dynamic":
+                upstream = parallel_config.eplb_config
+                if upstream.policy != "stair":
+                    raise ValueError("Cross-layer calibration requires the stair policy.")
+                if (
+                    min(upstream.window_size, upstream.step_interval, self.eplb_config.stair_config.load_window_bins)
+                    < 3
+                ):
+                    raise ValueError("Cross-layer calibration needs at least three load samples and bins.")
             if vllm_config.load_config.load_format == "dummy":
                 raise ValueError("Cross-layer EPLB requires checkpoint weights.")
         # Phase-filtered load collection is not supported with data parallelism

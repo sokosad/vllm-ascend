@@ -2928,6 +2928,22 @@ class TestEplbConfig(TestBase):
         config.parallel_config.enable_eplb = enable_eplb
         return config
 
+    def test_cross_layer_config(self):
+        config = self._vllm_config()
+        upstream = config.parallel_config.eplb_config
+        upstream.policy = "stair"
+        args = {"cross_layer": True, "expert_placement_path": "calibration.json"}
+        self.assertFalse(EplbConfig().cross_layer)
+        self.assertTrue(self._validate(args, config).eplb_config.cross_layer)
+        with self.assertRaisesRegex(ValueError, "expert_placement_path"):
+            self._validate({"cross_layer": True}, config)
+        upstream.policy = "default"
+        with self.assertRaisesRegex(ValueError, "stair policy"):
+            self._validate(args, config)
+        upstream.num_redundant_experts = 2
+        with self.assertRaisesRegex(ValueError, "selects its own budget"):
+            self._validate({**args, "mode": "static"}, config)
+
     def test_static_config(self):
         config = self._vllm_config()
         config.parallel_config.pipeline_parallel_size = 2
