@@ -48,9 +48,9 @@ def _place(load: np.ndarray, ep_size: int, extras: np.ndarray) -> np.ndarray | N
     # one expert visit distinct ranks, and every rank gets the same total.
     offset = 0
     for layer, count in enumerate(added):
-        experts = np.repeat(np.arange(logical), extras[layer])
+        experts: np.ndarray = np.repeat(np.arange(logical), extras[layer])
         positions = np.arange(count)
-        ranks = (positions + offset) % ep_size
+        ranks: np.ndarray = (positions + offset) % ep_size
         table[layer, ranks, base + positions // ep_size] = experts
         blocked[layer, experts, ranks] = True
         np.add.at(rank_load[layer], ranks, work[layer, experts])
